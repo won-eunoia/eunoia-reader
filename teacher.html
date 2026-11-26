@@ -69,7 +69,10 @@ async function view() {
       $('#body').innerHTML = `<div class="card" style="overflow-x:auto"><table><tr><th>이름 (누르면 상세)</th><th>이번 주 회차</th><th>이번 주 새 단어</th><th>복습 정답률</th><th>자주 놓친 단어</th><th>첨삭 지적</th><th>최근 지적 이유</th><th>전체 회차(완료)</th><th>마지막 저장</th></tr>${r.students.map(s => `<tr><td><a href="#" data-st="${esc(s.name)}">${esc(s.name)}</a></td><td>${s.weekSessions}</td><td>${s.weekWords}</td><td>${rate(s)}</td><td>${esc((s.missWords || []).join(', ') || '—')}</td><td>${s.corrections}</td><td class="muted">${esc((s.reasons || []).join(' / ') || '—')}</td><td>${s.sessions}(${s.finished})</td><td class="muted">${esc(String(s.updated).slice(0, 16))}</td></tr>`).join('')}</table></div><div id="detail"></div>`;
       document.querySelectorAll('[data-st]').forEach(a => a.onclick = async ev => {
         ev.preventDefault(); $('#detail').innerHTML = '불러오는 중...';
-        try { const d = await api('tStudent', { name: a.dataset.st }); $('#detail').innerHTML = detail(a.dataset.st, d.data, d.models || {}); bindDetail(a.dataset.st); }
+        try {
+          const [d, es] = await Promise.all([api('tStudent', { name: a.dataset.st }), api('tEssays')]);
+          $('#detail').innerHTML = essayHistory(a.dataset.st, es.essays) + detail(a.dataset.st, d.data, d.models || {}); bindDetail(a.dataset.st);
+        }
         catch (e) { $('#detail').textContent = '오류: ' + e.message; }
       });
     } else if (tab === 'report') {
@@ -100,6 +103,19 @@ const plainS = raw => String(raw).replace(/\//g, ' ').replace(/\s+/g, ' ').trim(
 // 문장 전체의 영어 순서 뜻
 const sentMean = (s, i) => (s.sentMeans || {})[i] || '';
 // 학생 상세: 직독직해 + 선생님 모범(입력하면 학생 '내 기록 보기'에 나란히 공개), 단어, 복습 결과
+// 학생 1명의 영작 → 첨삭 → 고쳐쓰기 기록 (최근 제출순)
+function essayHistory(name, all) {
+  const mine = (all || []).filter(e => e.name === name);
+  if (!mine.length) return '';
+  return `<div class="card"><h3>${esc(name)} · 영작 · 첨삭 · 고쳐쓰기 기록</h3>${mine.map(e => {
+    const fb = e.final, rv = e.revised;
+    return `<div class="cor"><b>${e.sessionNo}회차 · ${e.kind === 'words' ? '단어 영작' : esc(e.prompt || '장문 영작')}</b>
+      <span class="tag ${e.status === 'approved' ? 'ok' : ''}">${e.status === 'approved' ? '승인됨' : '대기'}${rv && rv.length ? ' · 고쳐쓰기 완료' : (Array.isArray(rv) ? ' · 확인 완료' : '')}</span>
+      <div style="white-space:pre-wrap;background:#faf8fd;padding:6px 8px;border-radius:6px;font-size:13px;margin:6px 0">${esc(e.text)}</div>
+      ${fb ? `${fb.praise ? `<div style="font-size:13px">👍 ${esc(fb.praise)}</div>` : ''}${fb.comment ? `<div style="font-size:13px">💬 ${esc(fb.comment)}</div>` : ''}${(fb.corrections || []).map(x => `<div style="font-size:13px;margin:4px 0"><span style="background:#f7d9d5">${esc(x.original)}</span> → <span style="background:#d8f0e2">${esc(x.corrected)}</span><br><span class="muted">📖 ${esc(x.reason)}</span></div>`).join('')}` : '<div class="muted" style="font-size:13px">(아직 승인된 첨삭 없음)</div>'}
+      ${rv && rv.length ? `<div style="font-size:13px;margin-top:6px"><b>학생 고쳐쓰기</b>${rv.map(r => `<div>✍️ ${esc(r.re)} <span class="muted">— ${esc(r.why)}</span></div>`).join('')}</div>` : ''}</div>`;
+  }).join('')}</div>`;
+}
 function detail(name, d, models = {}) {
   if (!d || !d.sessions) return '<div class="card">데이터가 없어요.</div>';
   return `<div class="card"><h3>${esc(name)}</h3>${d.sessions.slice().reverse().map(s => { const mm = models[s.n] || {}; return `<h4>${s.n}회차 · ${esc(s.date)}</h4>
@@ -130,6 +146,18 @@ function calc(sessions) {
   r.miss = r.miss.sort((a, b) => b[1] - a[1]).slice(0, 5).map(m => `${m[0]}(${m[1]})`);
   r.rate = (r.ok + r.no) ? Math.round(r.ok / (r.ok + r.no) * 100) + '%' : '—';
   return r;
+}
+// 비교용 정규화: 대소문자·문장부호·여러 공백 차이는 같은 문장으로 본다
+const normS = s => String(s || '').toLowerCase().replace(/[^a-z0-9' ]+/g, ' ').replace(/\s+/g, ' ').trim();
+// 승인된 첨삭의 고칠 문장마다 학생이 다시 쓴 것과 비교해 달성 여부 계산 (ok 바르게 고침 / diff 다르게 씀 / none 안 씀)
+function fixRows(e) {
+  if (e.status !== 'approved' || !e.final) return [];
+  const rv = Array.isArray(e.revised) ? e.revised : [];
+  return (e.final.corrections || []).map((c, i) => {
+    const r = rv.find(x => x && x.original === c.original && x.corrected === c.corrected) || rv[i] || null;
+    const re = r && r.re ? String(r.re).trim() : '';
+    return { c, r, re, st: !re ? 'none' : normS(re) === normS(c.corrected) ? 'ok' : 'diff' };
+  });
 }
 async function viewReport() {
   const [st, es] = await Promise.all([api('tStudents'), api('tEssays')]);
@@ -164,24 +192,44 @@ async function viewReport() {
     host.innerHTML = '불러오는 중...';
     if (!cache[who]) cache[who] = await api('tStudent', { name: who });
     const d = cache[who].data || { sessions: [] }, mm = cache[who].models || {};
-    const sess = (d.sessions || []).filter(R.fn), c = calc(sess), nset = new Set(sess.map(s => String(s.n)));
+    const real = (d.sessions || []).filter(R.fn), c = calc(real);
+    // 서버에 학습 기록이 없는 회차라도 영작(wb_essays)이 있으면 그 회차도 리포트에 넣는다 (기간은 제출일 기준)
+    const have = new Set((d.sessions || []).map(s => String(s.n))), extra = {};
+    allEssays.filter(e => e.name === who && !have.has(String(e.sessionNo))).forEach(e => {
+      const ts = Date.parse(e.submitted) || 0, ps = { n: +e.sessionNo, ts, date: ts ? fmtD(ts) : '', sentences: [], unknown: [], pseudo: true };
+      if (R.fn(ps)) extra[ps.n] = ps;
+    });
+    const sess = real.concat(Object.values(extra)).sort((a, b) => a.n - b.n), nset = new Set(sess.map(s => String(s.n)));
     const o1 = $('#o1').checked, o2 = $('#o2').checked, o3 = $('#o3').checked;
     const mine = allEssays.filter(e => e.name === who && nset.has(String(e.sessionNo)));
-    const corr = mine.reduce((a, e) => a + (e.status === 'approved' && e.final ? (e.final.corrections || []).length : 0), 0);
+    const fixOf = {}; mine.forEach(e => { fixOf[e.id] = fixRows(e); });
+    const allFix = mine.flatMap(e => fixOf[e.id]), corr = allFix.length, okAll = allFix.filter(f => f.st === 'ok').length;
+    // 회차별 학습 목표 달성 요약표
+    const sumRow = ss => {
+      const es = mine.filter(e => String(e.sessionNo) === String(ss.n));
+      const fx = es.flatMap(e => fixOf[e.id]), ok = fx.filter(f => f.st === 'ok').length;
+      const sents = (ss.sentences || []).length, unk = ss.unknown || [];
+      const rvOk = unk.reduce((a, u) => a + ((u.rv || {}).ok || 0), 0), rvNo = unk.reduce((a, u) => a + ((u.rv || {}).no || 0), 0);
+      const fixTxt = !es.length ? '—' : !es.some(e => e.status === 'approved' && e.final) ? '첨삭 대기' : fx.length ? `${ok} / ${fx.length}` : '고칠 곳 없음';
+      return `<tr><td><b>${ss.n}회차</b><br><span class="muted">${esc(ss.date || '')}</span></td><td>${sents ? `✅ ${sents}문장` : '—'}</td><td>${unk.length ? unk.length + '개' : '—'}</td><td>${rvOk + rvNo ? Math.round(rvOk / (rvOk + rvNo) * 100) + '%' : '—'}</td><td>${es.length ? '✅ ' + es.map(e => e.kind === 'words' ? '단어 영작' : '장문 영작').join(', ') : '—'}</td><td>${fixTxt}</td></tr>`;
+    };
     let h = `<h2 style="color:#4A3568;margin:14px 0 0">${esc(nameOf(who))} · 원서 워크북 학습 리포트</h2><div class="muted">기간: @@RANGE@@</div>
-      <div class="stats keep"><div><b>${c.n}</b>회차 (완료 ${c.fin})</div><div><b>${c.words}</b>모르는 단어</div><div><b>${c.rate}</b>복습 정답률</div><div><b>${corr}</b>첨삭 지적(승인분)</div></div>
-      ${c.miss.length ? `<p class="keep"><b>자주 놓친 단어</b> ${esc(c.miss.join(', '))}</p>` : ''}${sess.length ? '' : '<p class="muted">이 기간에 학습 기록이 없어요.</p>'}`;
+      <div class="stats keep"><div><b>${c.n}</b>회차 (완료 ${c.fin})</div><div><b>${c.words}</b>모르는 단어</div><div><b>${c.rate}</b>복습 정답률</div><div><b>${corr ? okAll + ' / ' + corr : '—'}</b>첨삭 반영 (바르게 고친 수)</div></div>
+      ${c.miss.length ? `<p class="keep"><b>자주 놓친 단어</b> ${esc(c.miss.join(', '))}</p>` : ''}${sess.length ? `<h3 style="color:#4A3568;margin:14px 0 6px">회차별 학습 목표 달성</h3><table class="rt keep" style="width:100%"><tr><th>회차</th><th>직독직해</th><th>새 단어</th><th>복습 정답률</th><th>영작 제출</th><th>첨삭 반영</th></tr>${sess.map(sumRow).join('')}</table>` : '<p class="muted">이 기간에 학습 기록이 없어요.</p>'}`;
     sess.slice().reverse().forEach(ss => {
-      h += `<div class="rbar">▶ ${ss.n}회차 · ${esc(ss.date || '')}</div>`;
+      h += `<div class="rbar">▶ ${ss.n}회차 · ${esc(ss.date || '')}</div>${ss.pseudo ? '<div class="muted keep" style="font-size:12px">(이 회차의 직독직해·단어 기록은 서버에 없고, 영작 기록만 있어요)</div>' : ''}`;
       if (o1 && (ss.sentences || []).length) h += (ss.sentences).map((sent, i) => `<div class="keep" style="margin-bottom:6px"><b>${esc(plainS(sent))}</b><br><span class="m">학생: ${esc(sentMean(ss, i) || '—')}</span>${(mm[ss.n] || {})[i] ? `<br><span class="t">모범: ${esc(mm[ss.n][i])}</span>` : ''}</div>`).join('');
       if (o2 && (ss.unknown || []).length) h += `<table class="rt keep" style="margin-top:6px"><tr><th>단어</th><th>짐작한 뜻</th><th>찾은 뜻</th><th>복습</th></tr>${ss.unknown.map(u => `<tr><td><b>${esc(u.word)}</b></td><td>${esc(u.guess || '—')}</td><td>${esc(u.myMeaning || '—')}</td><td>${u.rv ? `✅${u.rv.ok} ❌${u.rv.no}` : '—'}</td></tr>`).join('')}</table>`;
       if (o3) mine.filter(e => String(e.sessionNo) === String(ss.n)).forEach(e => {
-        const fb = e.status === 'approved' ? e.final : null;
-        h += `<div class="keep" style="margin-top:8px"><b>${e.kind === 'words' ? '단어 영작' : esc(e.prompt || '장문 영작')}</b> ${fb ? '' : '<span class="muted">(첨삭 대기 중)</span>'}
+        const fb = e.status === 'approved' ? e.final : null, fx = fixOf[e.id] || [], ok = fx.filter(f => f.st === 'ok').length;
+        const mark = st => st === 'ok' ? '✅ 바르게 고침' : st === 'diff' ? '△ 다시 확인' : '—';
+        h += `<div style="margin-top:8px"><div class="keep"><b>${e.kind === 'words' ? '단어 영작' : esc(e.prompt || '장문 영작')}</b> ${fb ? '' : '<span class="muted">(첨삭 대기 중)</span>'}
           <div style="white-space:pre-wrap;background:#faf8fd;padding:6px 8px;border-radius:6px;font-size:13px">${esc(e.text)}</div>
-          ${fb ? `${(fb.corrections || []).map(x => `<div style="font-size:13px;margin:4px 0"><span style="background:#f7d9d5">${esc(x.original)}</span> → <span style="background:#d8f0e2">${esc(x.corrected)}</span><br><span class="muted">${esc(x.reason)}</span></div>`).join('')}
-            ${fb.praise ? `<div style="font-size:13px">👍 ${esc(fb.praise)}</div>` : ''}${fb.comment ? `<div style="font-size:13px">💬 ${esc(fb.comment)}</div>` : ''}` : ''}
-          ${(e.revised || []).length ? `<div style="font-size:13px;margin-top:4px"><b>학생 고쳐쓰기</b>${e.revised.map(r => `<div>✍️ ${esc(r.re)} <span class="muted">— ${esc(r.why)}</span></div>`).join('')}</div>` : ''}</div>`;
+          ${fb ? `${fb.praise ? `<div style="font-size:13px;margin-top:4px">👍 ${esc(fb.praise)}</div>` : ''}${fb.comment ? `<div style="font-size:13px">💬 ${esc(fb.comment)}</div>` : ''}` : ''}</div>
+          ${fx.length ? `<div style="font-size:13px;margin:8px 0 3px"><b>선생님 첨삭 → 학생이 다시 쓴 것</b> · 고칠 문장 ${fx.length}개 중 <b>${ok}개</b>를 바르게 고쳤어요${Array.isArray(e.revised) ? '' : ' <span class="muted">(아직 다시 쓰지 않았어요)</span>'}</div>
+            <table class="rt" style="width:100%"><tr><th style="width:24px">#</th><th>학생이 쓴 문장</th><th>선생님 첨삭</th><th>학습 포인트</th><th>학생이 다시 쓴 것</th><th>달성</th></tr>${fx.map((f, i) => `<tr class="keep"><td>${i + 1}</td><td><span style="background:#f7d9d5">${esc(f.c.original)}</span></td><td><span style="background:#d8f0e2">${esc(f.c.corrected)}</span></td><td>${esc(f.c.reason || '—')}</td><td>${f.re ? esc(f.re) : '—'}</td><td>${mark(f.st)}</td></tr>`).join('')}</table>
+            ${fx.some(f => f.r && f.r.why) ? `<div style="font-size:12px;margin-top:3px"><span class="muted">학생이 정리한 이유</span> ${fx.map((f, i) => f.r && f.r.why ? `<div>${i + 1}) ${esc(f.r.why)}</div>` : '').join('')}</div>` : ''}`
+            : (fb ? '<div class="muted" style="font-size:13px;margin-top:4px">고칠 문장이 없어요. 잘 썼어요!</div>' : '')}</div>`;
       });
     });
     host.innerHTML = frame(h, R.label);
@@ -198,13 +246,13 @@ function card(e) {
   const fb = e.final || e.ai || {};
   const hasAi = !!(e.ai && (e.ai.corrections || e.ai.error));
   return `<div class="card" data-id="${e.id}"><div class="row" style="justify-content:space-between"><b>${esc(e.name)} · ${e.sessionNo}회차 · ${e.kind === 'words' ? '단어 영작' : esc(e.prompt || '장문 영작')}</b>
-    <span class="tag ${e.status === 'approved' ? 'ok' : ''}">${e.status === 'approved' ? '승인됨' : '대기'}${e.revised && e.revised.length ? ' · 학생 고쳐쓰기 완료' : ''}</span></div>
+    <span class="tag ${e.status === 'approved' ? 'ok' : ''}">${e.status === 'approved' ? '승인됨' : '대기'}${e.revised && e.revised.length ? ' · 학생 고쳐쓰기 완료' : (Array.isArray(e.revised) ? ' · 학생 확인 완료' : '')}</span></div>
     <p class="muted">${esc(e.prompt)}</p><div class="essay">${esc(e.text)}</div>
     ${fb.error ? `<p style="color:#c0392b">AI 첨삭 실패: ${esc(fb.error)} (AI 재첨삭을 눌러 보세요)</p>` : ''}
     <h4>첨삭 (선생님 전용 — AI 초안을 고친 뒤 승인하면 학생에게 공개)</h4><div class="cors">${(fb.corrections || []).map(corRow).join('')}</div>
     <button class="sec" data-add>+ 항목 추가</button>
     <p>칭찬</p><textarea data-g="praise">${esc(fb.praise)}</textarea><p>코멘트</p><textarea data-g="comment">${esc(fb.comment)}</textarea>
-    ${e.revised && e.revised.length ? `<h4>학생이 고쳐 쓴 내용</h4>${e.revised.map(r => `<div class="cor"><div class="muted">${esc(r.original)} → ${esc(r.corrected)}</div><div>✍️ ${esc(r.re)}</div><div>💬 ${esc(r.why)}</div></div>`).join('')}` : ''}
+    ${e.revised && e.revised.length ? `<h4>학생이 고쳐 쓴 내용 (첨삭 연습 기록)</h4>${e.revised.map(r => `<div class="cor"><div class="muted">${esc(r.original)} → ${esc(r.corrected)}</div>${r.reason ? `<div class="muted">📖 선생님 설명: ${esc(r.reason)}</div>` : ''}<div>✍️ 다시 쓴 문장: ${esc(r.re)}</div><div>💬 학생이 정리한 이유: ${esc(r.why)}</div></div>`).join('')}` : ''}
     <div class="row" style="margin-top:10px"><button class="gold" data-ok>${e.status === 'approved' ? '수정 내용 다시 저장' : '승인 (학생에게 공개)'}</button><button class="${hasAi || e.final ? 'sec' : 'gold'}" data-re>${hasAi ? 'AI 재첨삭' : 'AI 첨삭 초안 만들기'}</button><span class="muted" data-msg></span></div></div>`;
 }
 function collect(el) {
