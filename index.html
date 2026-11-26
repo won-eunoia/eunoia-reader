@@ -180,13 +180,15 @@ function viewLogin() {
     const name = nm.replace(/[|#]/g, '') + '#' + cd;
     $('#msg').textContent = ' 불러오는 중...';
     let local = null; try { local = JSON.parse(lsGet('wb_' + name)); } catch (e) {}
-    S = local || { name, sessions: [] }; models = {};
+    S = local || { name, sessions: [] }; models = {}; let pushLocal = false;
     try {
       const r = await api('load', { name });
       if (r.data && (r.data.updated || 0) >= (S.updated || 0)) S = r.data; // 더 최근에 저장된 쪽을 사용
+      else if ((S.sessions || []).length) pushLocal = true;                // 이 기기 기록이 더 최신이면 서버로 올려 준다
       essays = r.essays || []; models = r.models || {};
     } catch (e) { $('#msg').textContent = ' (서버에 연결하지 못해 이 기기 데이터로 시작해요)'; await new Promise(r => setTimeout(r, 900)); }
     S.name = name; S.display = nm; lsSet('wb_last', JSON.stringify({ nm, cd })); viewHome();
+    if (pushLocal) save();
   };
 }
 
