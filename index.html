@@ -41,6 +41,8 @@ textarea{min-height:110px}
 <script>
 const API = "https://script.google.com/macros/s/AKfycbz5yV1gPIesIaK0h2QCHeAn79V2wGRBdSQc2JUzHs0Wh_o2se_xcnmzaE20QNkC8UiQ/exec";  // ← Apps Script 웹 앱 URL을 여기에 넣는다 (CLAUDE.md의 배포 절차 참고)
 const ESSAY_EVERY = 3;
+// 기록이 서버에 저장되지 못해 사라진 학생: 이 번호까지는 '기록 없음'으로 채워 두고 그 다음 회차부터 시작한다 (실제 기록이 나중에 복구되면 실제 기록이 우선)
+const BASE_SESSIONS = { '장한별#3반': 18 };
 
 let S = { name: '', sessions: [] };   // 학생 전체 데이터 (서버에도 저장)
 let essays = [];                      // 서버에서 받아온 영작문 현황
@@ -100,7 +102,7 @@ function save() {
   saveT = setTimeout(flush, 800);
 }
 let synced = false;   // 이번에 서버 기록을 정상적으로 받아와 합쳤는지 (못 받았으면 서버를 덮어쓰지 않는다)
-const sessScore = x => (x.finished ? 1e6 : 0) + (x.sentences || []).length * 100 + (x.unknown || []).length * 10 + Object.keys(x.done || {}).length;
+const sessScore = x => (x.placeholder ? -1e7 : 0) + (x.finished ? 1e6 : 0) + (x.sentences || []).length * 100 + (x.unknown || []).length * 10 + Object.keys(x.done || {}).length;
 // 서버 기록을 이 기기 기록에 '합친다' (회차 번호 기준 합집합). 어느 쪽 기록도 버리지 않는다.
 function mergeServer(d) {
   if (!d) return;
@@ -116,6 +118,13 @@ async function pullMerge() {
   const r = await api('load', { name: S.name });
   mergeServer(r.data); essays = r.essays || essays; models = r.models || models; synced = true;
   return r;
+}
+function ensureBase() {
+  const base = BASE_SESSIONS[S.name]; if (!base) return false;
+  const have = new Set((S.sessions || []).map(s => +s.n)); let added = false;
+  for (let n = 1; n <= base; n++) if (!have.has(n)) { S.sessions.push({ n, ts: 0, date: '기록 없음', finished: true, placeholder: true, sentences: [], unknown: [], wordSents: [], done: {} }); added = true; }
+  if (added) S.sessions.sort((a, b) => a.n - b.n);
+  return added;
 }
 const nextN = () => Math.max(0, ...(S.sessions || []).map(s => +s.n || 0)) + 1;
 async function flush() {
@@ -217,17 +226,18 @@ function viewHome() {
   cur = null; inSteps = false; $('#who').textContent = (S.display || S.name) + ' ';
   try { history.replaceState({ home: 1 }, ''); } catch (e) {}
   const fixes = pendingFixes();
+  if (ensureBase() && synced) save();
   const n = nextN();
   app.innerHTML = `<div class="card"><h2>안녕, ${esc(S.display || S.name)}!</h2>
     ${synced ? `<button id="new">+ ${n}회차 시작하기</button>` : `<p class="muted">⚠ 서버에서 내 기록을 아직 못 받았어요. 인터넷을 확인하고 아래 버튼을 눌러 주세요.</p><button id="retry">다시 불러오기</button>`}
     ${fixes.length ? `<p><button class="gold" id="fix">✏️ 선생님 첨삭 도착 <span class="badge">${fixes.length}</span></button></p>` : ''}
     <button class="sec" id="out" style="margin-top:8px">다른 이름으로</button></div>
     ${longBlocks().length ? `<div class="card"><h2>✍️ 장문 영작</h2><p class="muted">회차를 3개 마칠 때마다 하나씩 쓸 수 있어요. 주제는 자유, ${LONG_MIN}문장 이상!</p>
-      ${longBlocks().map(bk => { const st = (S.longs || {})[bk.b] || {}; return `<div class="row" style="justify-content:space-between;margin:6px 0"><span>${bk.label} ${st.id ? '✅ 제출 완료' : st.text ? '✏️ 쓰는 중' : '🆕'}</span>
+      ${longBlocks().map(bk => { const st = longState(bk); return `<div class="row" style="justify-content:space-between;margin:6px 0"><span>${bk.label} ${st.id ? '✅ 제출 완료' : st.text ? '✏️ 쓰는 중' : '🆕'}</span>
         <button class="${st.id ? 'sec' : 'gold'}" data-long="${bk.b}">${st.id ? '내 글 보기' : st.text ? '이어 쓰기' : '쓰러 가기'}</button></div>`; }).join('')}</div>` : ''}
     <div class="card"><h2>내 회차</h2>${S.sessions.length ? S.sessions.slice().reverse().map(s => `
-      <div class="row" style="justify-content:space-between;margin:6px 0"><span>${s.n}회차 · ${esc(s.date)} ${s.finished ? '✅' : '진행 중'} <span class="muted">(문장 ${s.sentences.length} · 단어 ${(s.unknown || []).length})</span></span>
-      <button class="sec" data-n="${s.n}">${s.finished ? '내 기록 보기' : '이어하기'}</button></div>`).join('') : '<p class="muted">아직 없어요. 첫 회차를 시작해볼까요?</p>'}</div>`;
+      <div class="row" style="justify-content:space-between;margin:6px 0"><span>${s.n}회차 · ${esc(s.date)} ${s.finished ? '✅' : '진행 중'} ${s.placeholder ? '' : `<span class="muted">(문장 ${s.sentences.length} · 단어 ${(s.unknown || []).length})</span>`}</span>
+      ${s.placeholder ? '' : `<button class="sec" data-n="${s.n}">${s.finished ? '내 기록 보기' : '이어하기'}</button>`}</div>`).join('') : '<p class="muted">아직 없어요. 첫 회차를 시작해볼까요?</p>'}</div>`;
   if ($('#retry')) $('#retry').onclick = () => { $('#retry').textContent = '불러오는 중…'; pullMerge().then(() => viewHome()).catch(() => { $('#retry').textContent = '아직 연결이 안 돼요. 다시 눌러 주세요'; }); };
   if ($('#new')) $('#new').onclick = () => {
     unlockAudio();
@@ -522,9 +532,12 @@ function longBlocks() {
   }
   return out;
 }
+const longState = bk => { const st = (S.longs || {})[bk.b] || {}; if (st.id) return st; const e = (essays || []).find(x => x.kind === 'essay' && +x.sessionNo === bk.sessionNo); return e ? { ...st, id: e.id, text: st.text || e.text } : st; };
 function viewLong(bk) {
   S.longs = S.longs || {};
-  const st = S.longs[bk.b] = S.longs[bk.b] || { text: '' };
+  S.longs[bk.b] = S.longs[bk.b] || { text: '' };
+  { const ls = longState(bk); if (ls.id && !S.longs[bk.b].id) { S.longs[bk.b].id = ls.id; S.longs[bk.b].text = ls.text; } }
+  const st = S.longs[bk.b];
   const prompt = `장문 영작 (${bk.label})`;
   cur = null; inSteps = false; pushGuard();
   app.innerHTML = `<div class="card"><h2>✍️ 장문 영작 · ${esc(bk.label)}</h2>
