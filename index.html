@@ -99,14 +99,37 @@ function save() {
   clearTimeout(saveT);
   saveT = setTimeout(flush, 800);
 }
+let synced = false;   // 이번에 서버 기록을 정상적으로 받아와 합쳤는지 (못 받았으면 서버를 덮어쓰지 않는다)
+const sessScore = x => (x.finished ? 1e6 : 0) + (x.sentences || []).length * 100 + (x.unknown || []).length * 10 + Object.keys(x.done || {}).length;
+// 서버 기록을 이 기기 기록에 '합친다' (회차 번호 기준 합집합). 어느 쪽 기록도 버리지 않는다.
+function mergeServer(d) {
+  if (!d) return;
+  const m = new Map(); (S.sessions || []).forEach(s => m.set(s.n, s));
+  (d.sessions || []).forEach(s => { const o = m.get(s.n); if (!o) m.set(s.n, s); else if (o !== cur && sessScore(s) > sessScore(o)) m.set(s.n, s); });
+  S.sessions = [...m.values()].sort((a, b) => a.n - b.n);
+  const L = Object.assign({}, d.longs || {});
+  Object.entries(S.longs || {}).forEach(([k, v]) => { const o = L[k]; if (!o || (v.id && !o.id) || (v.text && !o.text)) L[k] = v; });
+  if (Object.keys(L).length) S.longs = L;
+  S.updated = Math.max(S.updated || 0, d.updated || 0);
+}
+async function pullMerge() {
+  const r = await api('load', { name: S.name });
+  mergeServer(r.data); essays = r.essays || essays; models = r.models || models; synced = true;
+  return r;
+}
+const nextN = () => Math.max(0, ...(S.sessions || []).map(s => +s.n || 0)) + 1;
 async function flush() {
   clearTimeout(saveT);
   if (!S.name) return;
   if (!API) { setSv('이 기기에만 저장돼요'); return; }
-  try { await api('save', { name: S.name, data: S }); setSv('✓ 저장됨'); }
+  try { await pullMerge(); await api('save', { name: S.name, data: S }); setSv('✓ 저장됨'); }
   catch (e) { setSv('⚠ 서버 저장 실패 — 이 기기에는 저장됐어요. 인터넷을 확인하세요'); }
 }
-document.addEventListener('visibilitychange', () => { if (document.hidden && S.name) flush(); });
+document.addEventListener('visibilitychange', () => {
+  if (!S.name) return;
+  if (document.hidden) flush();
+  else if (!cur && !inSteps && app.querySelector('#new')) pullMerge().then(() => viewHome()).catch(() => {});
+});
 
 /* ---------- TTS: 영어 음성을 직접 골라서 쓴다 (한국어 음성이 영어를 읽어 한국식 발음이 나는 문제 방지) ---------- */
 // CLAUDE.md §4-4의 교훈 유지: 첫 재생 전 무음 잠금 해제, 소리 겹침 시 cancel 후 120ms 지연, 음성 목록 지연 로딩 대비
@@ -180,15 +203,11 @@ function viewLogin() {
     const name = nm.replace(/[|#]/g, '') + '#' + cd;
     $('#msg').textContent = ' 불러오는 중...';
     let local = null; try { local = JSON.parse(lsGet('wb_' + name)); } catch (e) {}
-    S = local || { name, sessions: [] }; models = {}; let pushLocal = false;
-    try {
-      const r = await api('load', { name });
-      if (r.data && (r.data.updated || 0) >= (S.updated || 0)) S = r.data; // 더 최근에 저장된 쪽을 사용
-      else if ((S.sessions || []).length) pushLocal = true;                // 이 기기 기록이 더 최신이면 서버로 올려 준다
-      essays = r.essays || []; models = r.models || {};
-    } catch (e) { $('#msg').textContent = ' (서버에 연결하지 못해 이 기기 데이터로 시작해요)'; await new Promise(r => setTimeout(r, 900)); }
+    S = local || { name, sessions: [] }; S.name = name; models = {}; synced = false;
+    try { await pullMerge(); }
+    catch (e) { $('#msg').textContent = ' (서버에 연결하지 못했어요)'; await new Promise(r => setTimeout(r, 900)); }
     S.name = name; S.display = nm; lsSet('wb_last', JSON.stringify({ nm, cd })); viewHome();
-    if (pushLocal) save();
+    if (synced && S.sessions.length) save();
   };
 }
 
@@ -198,9 +217,9 @@ function viewHome() {
   cur = null; inSteps = false; $('#who').textContent = (S.display || S.name) + ' ';
   try { history.replaceState({ home: 1 }, ''); } catch (e) {}
   const fixes = pendingFixes();
-  const n = S.sessions.length + 1;
+  const n = nextN();
   app.innerHTML = `<div class="card"><h2>안녕, ${esc(S.display || S.name)}!</h2>
-    <button id="new">+ ${n}회차 시작하기</button>
+    ${synced ? `<button id="new">+ ${n}회차 시작하기</button>` : `<p class="muted">⚠ 서버에서 내 기록을 아직 못 받았어요. 인터넷을 확인하고 아래 버튼을 눌러 주세요.</p><button id="retry">다시 불러오기</button>`}
     ${fixes.length ? `<p><button class="gold" id="fix">✏️ 선생님 첨삭 도착 <span class="badge">${fixes.length}</span></button></p>` : ''}
     <button class="sec" id="out" style="margin-top:8px">다른 이름으로</button></div>
     ${longBlocks().length ? `<div class="card"><h2>✍️ 장문 영작</h2><p class="muted">회차를 3개 마칠 때마다 하나씩 쓸 수 있어요. 주제는 자유, ${LONG_MIN}문장 이상!</p>
@@ -209,7 +228,8 @@ function viewHome() {
     <div class="card"><h2>내 회차</h2>${S.sessions.length ? S.sessions.slice().reverse().map(s => `
       <div class="row" style="justify-content:space-between;margin:6px 0"><span>${s.n}회차 · ${esc(s.date)} ${s.finished ? '✅' : '진행 중'} <span class="muted">(문장 ${s.sentences.length} · 단어 ${(s.unknown || []).length})</span></span>
       <button class="sec" data-n="${s.n}">${s.finished ? '내 기록 보기' : '이어하기'}</button></div>`).join('') : '<p class="muted">아직 없어요. 첫 회차를 시작해볼까요?</p>'}</div>`;
-  $('#new').onclick = () => {
+  if ($('#retry')) $('#retry').onclick = () => { $('#retry').textContent = '불러오는 중…'; pullMerge().then(() => viewHome()).catch(() => { $('#retry').textContent = '아직 연결이 안 돼요. 다시 눌러 주세요'; }); };
+  if ($('#new')) $('#new').onclick = () => {
     unlockAudio();
     cur = { n, ts: Date.now(), date: new Date().toLocaleDateString('ko-KR'), sentences: [], unknown: [], wordSents: [], done: {}, finished: false };
     cur.review = { items: pickReview(n), results: {} };
